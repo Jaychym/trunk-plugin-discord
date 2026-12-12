@@ -1,6 +1,6 @@
 # Discord calls for Trunk Recorder Pro
 
-Version 0.1.2 — experimental native API v1 plugin, implemented as a Python 3.9+ executable using only the standard library. No external Python packages or separate systemd service required. Designed for Trunk Recorder Pro API v1 and Whisper sidecar JSON. Experimental: test with dry run before enabling delivery. The plugin requires Python 3.9+ on the recorder host (CI tests 3.11 and 3.13).
+Version 0.1.3 — experimental native API v1 plugin, implemented as a Python 3.9+ executable using only the standard library. No external Python packages or separate systemd service required. Designed for Trunk Recorder Pro API v1 and Whisper sidecar JSON. Experimental: test with dry run before enabling delivery. The plugin requires Python 3.9+ on the recorder host (CI tests 3.11 and 3.13).
 
 ## Install from GitHub
 
@@ -39,9 +39,15 @@ Tests use synthetic calls and mocked HTTP, never real webhook credentials. GitHu
 - https://www.trunkrecorder.pro/developer/plugins/events/
 - https://github.com/connorjfarrell/trunk-plugin-whisper
 
-## Discord pacing (v0.1.1)
+## Discord pacing (v0.1.3)
 
 A global minimum interval of 2.2 seconds between POST attempts (configurable upward to 60 seconds) limits this plugin instance to at most about 27 requests/minute. Discord's response headers can impose longer cooldowns. The first successful response for each webhook/limit and every 429 log safe numeric rate-limit headers, never the webhook URL. Rate-limit responses have a separate 20-attempt budget and a 180-second sender deadline; transient network/server errors have five attempts. This is conservative aggregate pacing, not a persistent pending queue or per-webhook scheduler. Version 0.1.2 batches ready calls for the same webhook to increase calls per request without increasing request frequency. Sustained traffic above that capacity can still overflow the bounded queue or expire queued calls; use talkgroup or duration filters when needed. Restarting the plugin still abandons pending calls. Stop the old forwarder before live delivery.
+
+The 2.2-second floor is a local safety setting, not an assumed Discord quota. Following [Discord's rate-limit documentation](https://docs.discord.com/developers/topics/rate-limits), exhausted buckets honor fractional `X-RateLimit-Reset-After` values, falling back to the absolute `X-RateLimit-Reset` timestamp. HTTP 429 uses the longest valid `Retry-After`, JSON `retry_after`, or reset hint, plus 150 ms of margin. Invalid values cannot shorten a valid delay. All webhooks and workers share one gate, so global and shared limits pause all sends; separate bucket scheduling is unnecessary at this conservative throughput. Limits returned on error responses are honored too. A cooldown longer than the call's retry budget remains active for subsequent calls.
+
+`discord-rate-state.sqlite` in the plugin data directory saves cooldowns and blocks for HTTP 401, 403, and 404 across restarts. Webhook identities are SHA-256 hashes; URLs and tokens are never written to this database. Blocked calls fail locally without HTTP requests. Replacing the webhook URL/token creates a new identity. After repairing permissions for an existing webhook, stop the plugin, open this database with SQLite, run `DELETE FROM blocked_webhooks WHERE status IN (401,403);`, and restart. A deleted webhook (404) should be replaced rather than retried. Do not delete the database to clear blocks, because that also discards active cooldowns. Absolute reset fallback and restart recovery depend on the host clock being correct; active waits use a monotonic clock.
+
+These controls cover this plugin process. Other applications sharing the same public IP can consume Discord's unauthenticated global limit independently. Rate-limit tests use simulated time and mocked HTTP, including shared/global 429s, invalid or conflicting hints, exhausted buckets, shutdown, persistent cooldowns and permanently blocked endpoints.
 
 ## Publishing a release
 
@@ -54,6 +60,6 @@ Missing transcripts no longer occupy upload workers. An empty completed transcri
 
 `batchSize` defaults to 3 (range 1–3). Calls are grouped opportunistically only when ready backlog exists and only for the same webhook URL. Audio filenames in multi-call messages are labeled on their embeds. Discord request pacing and retry handling are unchanged. Batching increases calls per request; it does not increase request frequency.
 
-Pending calls still do not survive a plugin restart. The SQLite ledger remains a successful-delivery ledger only. This release does not change recorder archives, cleanup policy, Whisper settings or webhook credentials.
+Pending calls still do not survive a plugin restart. The successful-delivery ledger does not store pending work; v0.1.3 adds a separate database for rate-limit state. These changes do not alter recorder archives, cleanup policy, Whisper settings or webhook credentials.
 
 Run all regression tests with `python3 -m unittest discover -v`. Tests cover missing/partial/empty transcripts, arrival-based deadlines, stale ready calls, batch text/audio bounds, separate webhooks, deferred-call failures, and queue capacity.

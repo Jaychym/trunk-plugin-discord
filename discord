@@ -16,7 +16,7 @@ import urllib.request
 import uuid
 from pathlib import Path
 
-VERSION = '0.1.2'
+VERSION = '0.1.3'
 MAX_AUDIO = 8 * 1024 * 1024
 SCHEMA = {'type':'object','properties':{
     'webhook': {'type':'string','title':'Default Discord webhook','x-secret':True,'default':''},
@@ -162,11 +162,50 @@ class NoRedirect(urllib.request.HTTPRedirectHandler):
     def redirect_request(self,*args,**kwargs): return None
 
 class Sender:
-    def __init__(self, stop, interval=2.2):
+    def __init__(self, stop, interval=2.2, state_path=None):
         self.stop=stop; self.lock=threading.Lock(); self.next_at=0
         self.interval=max(2.2,min(60,number(interval,2.2)))
         self.seen_limits=set()
+        self.blocked={}; self.state_path=state_path
+        if state_path:
+            db=sqlite3.connect(state_path)
+            try:
+                with db:
+                    db.execute('CREATE TABLE IF NOT EXISTS cooldown (id INTEGER PRIMARY KEY, until REAL NOT NULL)')
+                    db.execute('CREATE TABLE IF NOT EXISTS blocked_webhooks (key TEXT PRIMARY KEY, status INTEGER NOT NULL)')
+                row=db.execute('SELECT until FROM cooldown WHERE id=1').fetchone()
+                if row: self.next_at=time.monotonic()+max(0,row[0]-time.time())
+                self.blocked=dict(db.execute('SELECT key,status FROM blocked_webhooks'))
+            finally: db.close()
         self.opener=urllib.request.build_opener(NoRedirect())
+
+    def save_state(self, key=None, status=None):
+        if not self.state_path: return
+        db=sqlite3.connect(self.state_path)
+        try:
+            with db:
+                db.execute('INSERT OR REPLACE INTO cooldown VALUES (1,?)',(time.time()+max(0,self.next_at-time.monotonic()),))
+                if key is not None:
+                    db.execute('INSERT OR REPLACE INTO blocked_webhooks VALUES (?,?)',(key,status))
+        finally: db.close()
+
+    @staticmethod
+    def seconds(value):
+        value=number(value,-1)
+        return value if 0<=value<float('inf') else None
+
+    def reset_after(self, headers):
+        delay=self.seconds(headers.get('X-RateLimit-Reset-After'))
+        if delay is not None: return delay
+        reset=self.seconds(headers.get('X-RateLimit-Reset'))
+        return max(0,reset-time.time()) if reset is not None else None
+
+    def exhausted(self, headers):
+        if self.seconds(headers.get('X-RateLimit-Remaining'))==0:
+            delay=self.reset_after(headers)
+            if delay is not None:
+                self.next_at=max(self.next_at,time.monotonic()+delay+.15)
+                self.save_state()
 
     def rate_headers(self, headers):
         # Only numeric values and a known scope are logged; never URLs or tokens.
@@ -180,6 +219,9 @@ class Sender:
 
     def send(self,url,data,audio):
         p=urllib.parse.urlsplit(url); params=dict(urllib.parse.parse_qsl(p.query)); params['wait']='true'
+        # Webhook identity is independent of API version, host alias and query.
+        identity=p.path.split('/webhooks/',1)[-1].strip('/')
+        key=hashlib.sha256(identity.encode()).hexdigest()
         url=urllib.parse.urlunsplit(p._replace(query=urllib.parse.urlencode(params)))
         body,ctype=request_body(data,audio)
         failures=0; limited=0; last='unknown'
@@ -187,6 +229,8 @@ class Sender:
         while failures<5 and limited<20:
             if self.stop.is_set(): return False,'shutdown'
             with self.lock:
+                if key in self.blocked:
+                    return False,f'webhook blocked after HTTP {self.blocked[key]}; repair or replace webhook before clearing block'
                 wait=max(0,self.next_at-time.monotonic())
                 if time.monotonic()+wait>=deadline:
                     return False,f'retry deadline reached: {last}; HTTP 429 count={limited}'
@@ -194,32 +238,39 @@ class Sender:
                 if time.monotonic()>=deadline:
                     return False,f'retry deadline reached: {last}; HTTP 429 count={limited}'
                 self.next_at=time.monotonic()+self.interval
+                self.save_state()
                 req=urllib.request.Request(url,data=body,headers={'Content-Type':ctype,'User-Agent':'trunk-plugin-discord/'+VERSION},method='POST')
                 try:
                     with self.opener.open(req,timeout=10) as resp:
                         resp.read(65536)
-                        if resp.headers.get('X-RateLimit-Remaining')=='0':
-                            self.next_at=max(self.next_at,time.monotonic()+max(0,number(resp.headers.get('X-RateLimit-Reset-After')))+.15)
-                        key=(p.path,resp.headers.get('X-RateLimit-Limit'))
-                        if key not in self.seen_limits:
-                            self.seen_limits.add(key)
+                        self.exhausted(resp.headers)
+                        limit_key=(key,resp.headers.get('X-RateLimit-Limit'))
+                        if limit_key not in self.seen_limits:
+                            self.seen_limits.add(limit_key)
                             emit('log',level='info',message='Discord webhook limits: '+self.rate_headers(resp.headers))
                         return True,'sent'
                 except urllib.error.HTTPError as e:
                     try:
                         status=e.code; last=f'HTTP {status}'
+                        self.exhausted(e.headers)
                         if status==429:
                             limited+=1
-                            delay=number(e.headers.get('Retry-After'),1)
-                            try: delay=number(json.loads(e.read(65536)).get('retry_after'),delay)
+                            hints=[self.seconds(e.headers.get('Retry-After')),self.reset_after(e.headers)]
+                            try: hints.append(self.seconds(json.loads(e.read(65536)).get('retry_after')))
                             except (ValueError,AttributeError,OSError): pass
-                            if not 0<=delay<float('inf'): delay=1
-                            delay=max(.25,delay)+.15
+                            # Never let an invalid or shorter body override a valid header.
+                            delay=max(.25,max((h for h in hints if h is not None),default=1))+.15
                             self.next_at=max(self.next_at,time.monotonic()+delay)
+                            # All buckets share this gate, including global and shared 429s.
+                            self.save_state()
                             emit('log',level='warning',message=f'Discord HTTP 429; cooldown {delay:.2f}s; '+self.rate_headers(e.headers))
                             if time.monotonic()+delay>=deadline:
                                 return False,f'rate limit exceeds retry budget: HTTP 429; retry after {delay:.2f}s'
                             continue
+                        if status in (401,403,404):
+                            self.blocked[key]=status
+                            self.save_state(key,status)
+                            emit('log',level='error',message=f'Discord webhook blocked after HTTP {status}; repair or replace webhook before clearing block')
                         if status!=408 and not 500<=status<=599: return False,last
                         failures+=1
                     finally: e.close()
@@ -232,7 +283,8 @@ class Sender:
 class Plugin:
     def __init__(self, hello):
         self.config=hello.get('config') or {}; self.systems=hello.get('systems') or []
-        self.stop=threading.Event(); self.jobs=queue.Queue(maxsize=512); self.sender=Sender(self.stop,self.config.get('sendIntervalSeconds',2.2))
+        self.stop=threading.Event(); self.jobs=queue.Queue(maxsize=512)
+        self.sender=Sender(self.stop,self.config.get('sendIntervalSeconds',2.2),Path(hello.get('data_dir') or '.')/'discord-rate-state.sqlite')
         self.lock=threading.Lock(); self.pending=set(); self.waiting={}
         self.max_age=max(30,min(1800,number(self.config.get('maxQueueAgeSeconds'),300)))
         self.batch_size=max(1,min(3,int(number(self.config.get('batchSize'),3))))
