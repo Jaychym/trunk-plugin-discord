@@ -16,7 +16,7 @@ import urllib.request
 import uuid
 from pathlib import Path
 
-VERSION = '0.1.1'
+VERSION = '0.1.2'
 MAX_AUDIO = 8 * 1024 * 1024
 SCHEMA = {'type':'object','properties':{
     'webhook': {'type':'string','title':'Default Discord webhook','x-secret':True,'default':''},
@@ -26,7 +26,9 @@ SCHEMA = {'type':'object','properties':{
     'attachAudio': {'type':'boolean','title':'Attach audio','default':True},
     'minimumSeconds': {'type':'number','title':'Minimum call duration (seconds)','minimum':0,'default':0},
     'sendIntervalSeconds': {'type':'number','title':'Minimum Discord request interval (seconds)','minimum':2.2,'maximum':60,'default':2.2},
-    'workers': {'type':'integer','title':'Concurrent transcript workers','minimum':1,'maximum':8,'default':4},
+    'workers': {'type':'integer','title':'Concurrent upload workers','minimum':1,'maximum':8,'default':4},
+    'maxQueueAgeSeconds': {'type':'integer','title':'Maximum queued call age (seconds)','minimum':30,'maximum':1800,'default':300},
+    'batchSize': {'type':'integer','title':'Maximum calls per Discord message','minimum':1,'maximum':3,'default':3},
 }}
 SYSTEM_SCHEMA={'type':'object','properties':{
     'enabled':{'type':'boolean','title':'Forward this system','default':False},
@@ -37,6 +39,7 @@ MANIFEST={'id':'discord','name':'Discord calls','version':VERSION,'description':
 OUT_LOCK=threading.Lock()
 
 def emit(kind, **fields):
+    if kind=='log' and fields.get('level')=='warning': fields['level']='warn'
     with OUT_LOCK:
         print(json.dumps({'type':kind,**fields},ensure_ascii=False),flush=True)
 
@@ -82,6 +85,16 @@ def wait_transcript(event, seconds, stop):
         stop.wait(min(.25,remaining))
     return ''
 
+def read_transcript(event):
+    # None means not ready; an empty string is a completed empty transcript.
+    path=transcript_path(event)
+    if path:
+        try:
+            with path.open(encoding='utf-8') as f: data=json.load(f)
+            if isinstance(data,dict) and isinstance(data.get('text'),str): return data['text'].strip()
+        except (OSError,ValueError): pass
+    return None
+
 def clip(s,n): return str(s)[:n]
 
 def payload(event, text, audio):
@@ -111,6 +124,23 @@ def audio_file(event):
     return None
 
 def request_body(data, audio):
+    if isinstance(audio,list):
+        boundary=uuid.uuid4().hex
+        parts=[]; attachments=[]; total=0
+        for i,path in enumerate(audio):
+            if path is None: continue
+            with path.open('rb') as f: content=f.read(MAX_AUDIO+1)
+            total+=len(content)
+            if total>MAX_AUDIO: raise OSError('batch audio too large')
+            ext='m4a' if path.suffix.lower()=='.m4a' else 'wav'
+            filename=f'call-{i+1}.{ext}'
+            attachments.append({'id':i,'filename':filename})
+            mime='audio/mp4' if ext=='m4a' else 'audio/wav'
+            parts.append(f'--{boundary}\r\nContent-Disposition: form-data; name="files[{i}]"; filename="{filename}"\r\nContent-Type: {mime}\r\n\r\n'.encode()+content+b'\r\n')
+        if not attachments: return json.dumps(data,ensure_ascii=False).encode(),'application/json'
+        data=dict(data,attachments=attachments)
+        first=f'--{boundary}\r\nContent-Disposition: form-data; name="payload_json"\r\nContent-Type: application/json\r\n\r\n'.encode()+json.dumps(data,ensure_ascii=False).encode()+b'\r\n'
+        return first+b''.join(parts)+f'--{boundary}--\r\n'.encode(),'multipart/form-data; boundary='+boundary
     raw=json.dumps(data,ensure_ascii=False).encode()
     if audio is None: return raw,'application/json'
     boundary=uuid.uuid4().hex
@@ -124,6 +154,9 @@ def request_body(data, audio):
     body=(f'--{boundary}\r\nContent-Disposition: form-data; name="payload_json"\r\nContent-Type: application/json\r\n\r\n'.encode()+raw+
           f'\r\n--{boundary}\r\nContent-Disposition: form-data; name="files[0]"; filename="call.{ext}"\r\nContent-Type: {mime}\r\n\r\n'.encode()+content+f'\r\n--{boundary}--\r\n'.encode())
     return body,'multipart/form-data; boundary='+boundary
+
+def embed_size(embed):
+    return len(embed.get('title',''))+len(embed.get('description',''))+sum(len(f['name'])+len(f['value']) for f in embed.get('fields',[]))
 
 class NoRedirect(urllib.request.HTTPRedirectHandler):
     def redirect_request(self,*args,**kwargs): return None
@@ -200,13 +233,20 @@ class Plugin:
     def __init__(self, hello):
         self.config=hello.get('config') or {}; self.systems=hello.get('systems') or []
         self.stop=threading.Event(); self.jobs=queue.Queue(maxsize=512); self.sender=Sender(self.stop,self.config.get('sendIntervalSeconds',2.2))
-        self.lock=threading.Lock(); self.pending=set()
+        self.lock=threading.Lock(); self.pending=set(); self.waiting={}
+        self.max_age=max(30,min(1800,number(self.config.get('maxQueueAgeSeconds'),300)))
+        self.batch_size=max(1,min(3,int(number(self.config.get('batchSize'),3))))
         self.db=sqlite3.connect(Path(hello.get('data_dir') or '.')/'discord-state.sqlite',check_same_thread=False)
         self.db.execute('CREATE TABLE IF NOT EXISTS sent (key TEXT PRIMARY KEY, ts INTEGER NOT NULL)')
         self.db.execute('DELETE FROM sent WHERE ts < ?', (int(time.time())-7*86400,)); self.db.commit()
         self.workers=[]
     def result(self,event,outcome,message):
         emit('call.result',path=event['path'],outcome=outcome,message=message)
+    def finish(self,job,outcome,message):
+        with self.lock:
+            if job['key'] not in self.pending: return
+            self.pending.remove(job['key'])
+        self.result(job['event'],outcome,message)
     def system(self,event):
         c=event.get('call',{}); sid=c.get('system_id',event.get('system_id')); idx=event.get('system'); name=c.get('short_name') or str(event['path']).split('/')[0]
         for s in self.systems:
@@ -222,45 +262,107 @@ class Plugin:
         url=conf.get('webhook') or self.config.get('webhook',''); dry=self.config.get('dryRun',True)
         if not dry and not webhook_valid(url): return self.result(event,'failed','invalid Discord webhook')
         key=hashlib.sha256((event['path']+'\0'+url).encode()).hexdigest()
+        now=time.monotonic()
+        wait=max(0,min(300,number(self.config.get('transcriptWaitSeconds'),30)))
         with self.lock:
             if key in self.pending: return  # original event will receive its result
             if not dry and self.db.execute('SELECT 1 FROM sent WHERE key=?',(key,)).fetchone(): return self.result(event,'ok','already sent')
+            if len(self.pending)>=512: return self.result(event,'failed','queue full')
             self.pending.add(key)
-        try: self.jobs.put_nowait((event,url,key))
-        except queue.Full:
-            with self.lock: self.pending.discard(key)
-            self.result(event,'failed','queue full')
+            self.waiting[key]={'event':event,'url':url,'key':key,'enqueued':now,'deadline':now+wait,'expires':now+self.max_age}
+    def scan_transcripts(self):
+        # Never occupy an upload worker while Whisper is still processing.
+        with self.lock: waiting=list(self.waiting.values())
+        for job in waiting:
+            if self.stop.is_set(): return
+            outcome=None; message=''
+            try:
+                text=read_transcript(job['event'])
+                now=time.monotonic()
+                if now>=job['expires']: outcome='failed'; message='queue age limit reached'
+                elif text is None and now<job['deadline']: continue
+                elif not text and self.config.get('requireTranscript',True): outcome='skipped'; message='no transcript'
+            except Exception as exc:
+                outcome='failed'; message='invalid transcript event'
+                emit('log',level='error',message='Transcript check error: '+type(exc).__name__)
+            with self.lock:
+                if self.waiting.pop(job['key'],None) is None: continue
+            if outcome: self.finish(job,outcome,message)
+            else:
+                job['text']=text or ''
+                self.jobs.put_nowait(job)  # total pending, including ready jobs, is bounded to 512
+    def monitor(self):
+        next_metrics=time.monotonic()+5
+        while not self.stop.is_set():
+            self.scan_transcripts()
+            now=time.monotonic()
+            if now>=next_metrics:
+                with self.lock:
+                    waiting=len(self.waiting); ready=self.jobs.qsize(); active=max(0,len(self.pending)-waiting-ready)
+                emit('metrics',queued=waiting+ready,inFlight=active,extra={'waitingForTranscript':waiting,'readyToSend':ready})
+                next_metrics=now+5
+            self.stop.wait(.25)
+    def prepare(self,job):
+        if self.stop.is_set(): self.finish(job,'failed','shutdown'); return None
+        if time.monotonic()>=job['expires']: self.finish(job,'failed','queue age limit reached'); return None
+        event=job['event']; text=job['text']
+        audio=audio_file(event) if self.config.get('attachAudio',True) else None
+        if self.config.get('dryRun',True):
+            emit('log',level='info',message=f"Dry run: {event['path']}; transcript={bool(text)} audio={bool(audio)}")
+            self.finish(job,'skipped','dry run'); return None
+        embed=payload(event,text,audio)['embeds'][0]
+        return job,embed,audio
     def worker(self):
         while not self.stop.is_set():
-            try: event,url,key=self.jobs.get(timeout=.2)
+            try: first=self.jobs.get(timeout=.2)
             except queue.Empty: continue
-            outcome='failed'; message='internal error'
+            taken=[first]; batch=[]; deferred=[]; returned=set()
             try:
-                text=wait_transcript(event,max(0,min(300,number(self.config.get('transcriptWaitSeconds'),30))),self.stop)
-                if self.stop.is_set(): message='shutdown'
-                elif not text and self.config.get('requireTranscript',True): outcome='skipped'; message='no transcript'
-                else:
-                    audio=audio_file(event) if self.config.get('attachAudio',True) else None
-                    if self.config.get('dryRun',True):
-                        outcome='skipped'; message='dry run'; emit('log',level='info',message=f"Dry run: {event['path']}; transcript={bool(text)} audio={bool(audio)}")
-                    else:
-                        ok,message=self.sender.send(url,payload(event,text,audio),audio)
-                        if ok:
-                            outcome='ok'
-                            with self.lock:
-                                self.db.execute('INSERT OR REPLACE INTO sent VALUES (?,?)',(key,int(time.time()))); self.db.commit()
-                        else: emit('log',level='warning',message='Discord delivery failed: '+message)
+                item=self.prepare(first)
+                if item is None: continue
+                batch.append(item)
+                chars=embed_size(item[1]); audio_bytes=item[2].stat().st_size if item[2] else 0
+                for _ in range(self.batch_size-1):
+                    try: job=self.jobs.get_nowait()
+                    except queue.Empty: break
+                    taken.append(job)
+                    if job['url']!=first['url']: deferred.append(job); break
+                    item=self.prepare(job)
+                    if item is None: continue
+                    size=item[2].stat().st_size if item[2] else 0
+                    # Reserve room for the audio filename fields used in batches.
+                    if chars+embed_size(item[1])+100*self.batch_size>6000 or audio_bytes+size>MAX_AUDIO:
+                        deferred.append(job); break
+                    batch.append(item); chars+=embed_size(item[1]); audio_bytes+=size
+                # Return deferred jobs before HTTP work so another worker can send them.
+                for job in deferred:
+                    self.jobs.put_nowait(job); returned.add(job['key'])
+                deferred=[]
+                if len(batch)>1:
+                    for i,(_,embed,audio) in enumerate(batch):
+                        if audio: embed['fields'].append({'name':'Audio file','value':f"call-{i+1}{audio.suffix.lower()}",'inline':True})
+                data={'allowed_mentions':{'parse':[]},'embeds':[b[1] for b in batch]}
+                audio=[b[2] for b in batch] if len(batch)>1 else batch[0][2]
+                ok,message=self.sender.send(first['url'],data,audio)
+                if ok:
+                    with self.lock:
+                        self.db.executemany('INSERT OR REPLACE INTO sent VALUES (?,?)',[(b[0]['key'],int(time.time())) for b in batch]); self.db.commit()
+                else: emit('log',level='warning',message='Discord delivery failed: '+message)
+                for job,_,_ in batch: self.finish(job,'ok' if ok else 'failed',message)
             except Exception as exc:
                 # Do not print exception text: HTTP exceptions may contain webhook URLs.
                 emit('log',level='error',message='Discord processing error: '+type(exc).__name__)
+                for job in taken:
+                    with self.lock: unfinished=job['key'] in self.pending
+                    if unfinished and job not in deferred and job['key'] not in returned: self.finish(job,'failed','internal error')
             finally:
-                self.result(event,outcome,message)
-                with self.lock: self.pending.discard(key)
-                self.jobs.task_done()
+                for job in deferred: self.jobs.put_nowait(job)
+                for _ in taken: self.jobs.task_done()
     def run(self):
         for _ in range(max(1,min(8,int(number(self.config.get('workers'),4))))):
             t=threading.Thread(target=self.worker,daemon=True); t.start(); self.workers.append(t)
         emit('ready'); emit('status',state='ok',message='Dry run enabled' if self.config.get('dryRun',True) else 'Discord uploader ready')
+        monitor=threading.Thread(target=self.monitor,name='transcript-monitor',daemon=True); monitor.start()
         try:
             for line in sys.stdin:
                 try:
@@ -272,8 +374,12 @@ class Plugin:
                     if isinstance(locals().get('event'),dict) and event.get('type')=='call.concluded' and event.get('path'): self.result(event,'failed','invalid event')
         finally:
             self.stop.set()
+            monitor.join(1)
+            with self.lock:
+                waiting=list(self.waiting.values()); self.waiting.clear()
+            for job in waiting: self.finish(job,'failed','shutdown')
             while True:
-                try: event,_,_=self.jobs.get_nowait(); self.result(event,'failed','shutdown'); self.jobs.task_done()
+                try: job=self.jobs.get_nowait(); self.finish(job,'failed','shutdown'); self.jobs.task_done()
                 except queue.Empty: break
             for t in self.workers: t.join(.5)
 
