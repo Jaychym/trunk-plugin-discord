@@ -16,7 +16,7 @@ import urllib.request
 import uuid
 from pathlib import Path
 
-VERSION = '0.1.0'
+VERSION = '0.1.1'
 MAX_AUDIO = 8 * 1024 * 1024
 SCHEMA = {'type':'object','properties':{
     'webhook': {'type':'string','title':'Default Discord webhook','x-secret':True,'default':''},
@@ -25,6 +25,7 @@ SCHEMA = {'type':'object','properties':{
     'requireTranscript': {'type':'boolean','title':'Skip calls without a transcript','default':True},
     'attachAudio': {'type':'boolean','title':'Attach audio','default':True},
     'minimumSeconds': {'type':'number','title':'Minimum call duration (seconds)','minimum':0,'default':0},
+    'sendIntervalSeconds': {'type':'number','title':'Minimum Discord request interval (seconds)','minimum':2.2,'maximum':60,'default':2.2},
     'workers': {'type':'integer','title':'Concurrent transcript workers','minimum':1,'maximum':8,'default':4},
 }}
 SYSTEM_SCHEMA={'type':'object','properties':{
@@ -128,41 +129,77 @@ class NoRedirect(urllib.request.HTTPRedirectHandler):
     def redirect_request(self,*args,**kwargs): return None
 
 class Sender:
-    def __init__(self, stop):
+    def __init__(self, stop, interval=2.2):
         self.stop=stop; self.lock=threading.Lock(); self.next_at=0
+        self.interval=max(2.2,min(60,number(interval,2.2)))
+        self.seen_limits=set()
         self.opener=urllib.request.build_opener(NoRedirect())
+
+    def rate_headers(self, headers):
+        # Only numeric values and a known scope are logged; never URLs or tokens.
+        fields=[]
+        for key in ('X-RateLimit-Limit','X-RateLimit-Remaining','X-RateLimit-Reset-After','Retry-After'):
+            value=headers.get(key,'')
+            if re.fullmatch(r'\d+(?:\.\d+)?',str(value)): fields.append(f'{key}={value}')
+        scope=headers.get('X-RateLimit-Scope','')
+        if scope in ('user','global','shared'): fields.append(f'scope={scope}')
+        return ' '.join(fields) or 'no rate-limit headers'
+
     def send(self,url,data,audio):
         p=urllib.parse.urlsplit(url); params=dict(urllib.parse.parse_qsl(p.query)); params['wait']='true'
         url=urllib.parse.urlunsplit(p._replace(query=urllib.parse.urlencode(params)))
         body,ctype=request_body(data,audio)
-        for attempt in range(5):
+        failures=0; limited=0; last='unknown'
+        deadline=time.monotonic()+180
+        while failures<5 and limited<20:
             if self.stop.is_set(): return False,'shutdown'
             with self.lock:
-                if self.stop.wait(max(0,self.next_at-time.monotonic())): return False,'shutdown'
-                req=urllib.request.Request(url,data=body,headers={'Content-Type':ctype,'User-Agent':'trunk-plugin-discord/0.1.0'},method='POST')
+                wait=max(0,self.next_at-time.monotonic())
+                if time.monotonic()+wait>=deadline:
+                    return False,f'retry deadline reached: {last}; HTTP 429 count={limited}'
+                if self.stop.wait(wait): return False,'shutdown'
+                if time.monotonic()>=deadline:
+                    return False,f'retry deadline reached: {last}; HTTP 429 count={limited}'
+                self.next_at=time.monotonic()+self.interval
+                req=urllib.request.Request(url,data=body,headers={'Content-Type':ctype,'User-Agent':'trunk-plugin-discord/'+VERSION},method='POST')
                 try:
                     with self.opener.open(req,timeout=10) as resp:
                         resp.read(65536)
-                        if resp.headers.get('X-RateLimit-Remaining')=='0': self.next_at=time.monotonic()+max(0,number(resp.headers.get('X-RateLimit-Reset-After')))
+                        if resp.headers.get('X-RateLimit-Remaining')=='0':
+                            self.next_at=max(self.next_at,time.monotonic()+max(0,number(resp.headers.get('X-RateLimit-Reset-After')))+.15)
+                        key=(p.path,resp.headers.get('X-RateLimit-Limit'))
+                        if key not in self.seen_limits:
+                            self.seen_limits.add(key)
+                            emit('log',level='info',message='Discord webhook limits: '+self.rate_headers(resp.headers))
                         return True,'sent'
                 except urllib.error.HTTPError as e:
-                    status=e.code
-                    if status==429:
-                        delay=number(e.headers.get('Retry-After'),1)
-                        try: delay=number(json.loads(e.read(65536)).get('retry_after'),delay)
-                        except (ValueError,AttributeError): pass
-                        self.next_at=time.monotonic()+max(.25,delay)
-                        if delay>120: return False,'rate limit exceeds retry budget'
-                    elif status!=408 and not 500<=status<=599: return False,f'HTTP {status}'
-                    e.close()
-                except (OSError,urllib.error.URLError): pass
-            if self.stop.wait(min(16,2**attempt)): return False,'shutdown'
-        return False,'retry limit reached'
+                    try:
+                        status=e.code; last=f'HTTP {status}'
+                        if status==429:
+                            limited+=1
+                            delay=number(e.headers.get('Retry-After'),1)
+                            try: delay=number(json.loads(e.read(65536)).get('retry_after'),delay)
+                            except (ValueError,AttributeError,OSError): pass
+                            if not 0<=delay<float('inf'): delay=1
+                            delay=max(.25,delay)+.15
+                            self.next_at=max(self.next_at,time.monotonic()+delay)
+                            emit('log',level='warning',message=f'Discord HTTP 429; cooldown {delay:.2f}s; '+self.rate_headers(e.headers))
+                            if time.monotonic()+delay>=deadline:
+                                return False,f'rate limit exceeds retry budget: HTTP 429; retry after {delay:.2f}s'
+                            continue
+                        if status!=408 and not 500<=status<=599: return False,last
+                        failures+=1
+                    finally: e.close()
+                except (OSError,urllib.error.URLError) as exc:
+                    failures+=1; last=type(exc).__name__
+                emit('log',level='warning',message=f'Discord transient failure: {last} ({failures}/5)')
+            if self.stop.wait(min(16,2**max(0,failures-1))): return False,'shutdown'
+        return False,f'retry limit reached: {last}; HTTP 429 count={limited}'
 
 class Plugin:
     def __init__(self, hello):
         self.config=hello.get('config') or {}; self.systems=hello.get('systems') or []
-        self.stop=threading.Event(); self.jobs=queue.Queue(maxsize=512); self.sender=Sender(self.stop)
+        self.stop=threading.Event(); self.jobs=queue.Queue(maxsize=512); self.sender=Sender(self.stop,self.config.get('sendIntervalSeconds',2.2))
         self.lock=threading.Lock(); self.pending=set()
         self.db=sqlite3.connect(Path(hello.get('data_dir') or '.')/'discord-state.sqlite',check_same_thread=False)
         self.db.execute('CREATE TABLE IF NOT EXISTS sent (key TEXT PRIMARY KEY, ts INTEGER NOT NULL)')

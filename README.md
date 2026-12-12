@@ -1,6 +1,6 @@
 # Discord calls for Trunk Recorder Pro
 
-Version 0.1.0 — experimental native API v1 plugin, implemented as a Python 3.9+ executable using only the standard library. No external Python packages or separate systemd service required. Tested against simulated protocol events, not a live recorder. Designed for Trunk Recorder Pro 0.5.1 and Whisper sidecar JSON; compatibility is not yet confirmed on that release.
+Version 0.1.1 — experimental native API v1 plugin, implemented as a Python 3.9+ executable using only the standard library. No external Python packages or separate systemd service required. Tested against simulated protocol events, not a live recorder. Designed for Trunk Recorder Pro 0.5.1 and Whisper sidecar JSON; compatibility is not yet confirmed on that release.
 
 ## Installation on Debian/Linux
 
@@ -34,3 +34,7 @@ Tests use synthetic calls and mocked HTTP, never real webhook credentials. GitHu
 - https://www.trunkrecorder.pro/developer/plugins/protocol/
 - https://www.trunkrecorder.pro/developer/plugins/events/
 - https://github.com/connorjfarrell/trunk-plugin-whisper
+
+## Discord pacing (v0.1.1)
+
+A global minimum interval of 2.2 seconds between POST attempts (configurable upward to 60 seconds) limits this plugin instance to at most about 27 requests/minute. Discord's response headers can impose longer cooldowns. The first successful response for each webhook/limit and every 429 log safe numeric rate-limit headers, never the webhook URL. Rate-limit responses have a separate 20-attempt budget and a 180-second sender deadline; transient network/server errors have five attempts. This is conservative aggregate pacing, not a persistent pending queue or per-webhook scheduler. If incoming calls exceed outgoing capacity, filter calls or use a future batching implementation; the existing bounded in-memory queue can still overflow. Restarting the plugin still abandons pending calls. Stop the old forwarder before live delivery.
