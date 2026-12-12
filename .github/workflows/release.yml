@@ -1,0 +1,75 @@
+name: Release plugin
+on:
+  release:
+    types: [published]
+  workflow_dispatch:
+  push:
+    branches: [main]
+    paths:
+      - '.github/workflows/release.yml'
+      - 'discord'
+      - 'manifest.json'
+      - 'README.md'
+      - 'LICENSE'
+permissions:
+  contents: read
+jobs:
+  package:
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: write
+      id-token: write
+      attestations: write
+    steps:
+      - uses: actions/checkout@v6
+      - uses: actions/setup-python@v6
+        with:
+          python-version: '3.13'
+      - name: Test
+        run: python -m unittest -v test_discord.py
+      - name: Package and verify
+        shell: bash
+        run: |
+          set -euo pipefail
+          version="$(python discord --version)"
+          if [[ "$GITHUB_REF_TYPE" == tag && "$GITHUB_REF_NAME" != "v$version" ]]; then
+            echo "Release tag does not match plugin version"; exit 1
+          fi
+          mkdir -p dist
+          python discord --describe > "dist/discord-$version.manifest.json"
+          python - <<'PY'
+          import json, pathlib, subprocess
+          version = subprocess.check_output(['python', 'discord', '--version'], text=True).strip()
+          assert json.loads(pathlib.Path(f'dist/discord-{version}.manifest.json').read_text()) == json.loads(pathlib.Path('manifest.json').read_text()), 'manifest differs from executable'
+          PY
+          for target in x86_64-unknown-linux-gnu aarch64-unknown-linux-gnu universal-apple-darwin; do
+            name="discord-$version-$target"
+            stage="$(mktemp -d)"
+            mkdir "$stage/$name"
+            install -m 755 discord "$stage/$name/discord"
+            install -m 644 README.md LICENSE "$stage/$name/"
+            tar -C "$stage" -czf "dist/$name.tar.gz" "$name"
+            mkdir "$stage/check"
+            tar -C "$stage/check" -xzf "dist/$name.tar.gz"
+            "$stage/check/$name/discord" --describe > "$stage/check/manifest.json"
+            cmp "$stage/check/manifest.json" "dist/discord-$version.manifest.json"
+            rm -rf "$stage"
+          done
+          (cd dist && sha256sum *.tar.gz *.manifest.json > SHA256SUMS && sha256sum -c SHA256SUMS)
+      - name: Attest release files
+        if: github.ref_type == 'tag'
+        uses: actions/attest@v4
+        with:
+          subject-path: 'dist/*'
+      - name: Upload to published GitHub release
+        if: github.ref_type == 'tag'
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          gh release view "$GITHUB_REF_NAME" --repo "$GITHUB_REPOSITORY"
+          gh release upload "$GITHUB_REF_NAME" dist/* --repo "$GITHUB_REPOSITORY"
+      - name: Package artifacts for inspection
+        uses: actions/upload-artifact@v4
+        with:
+          name: discord-release-packages
+          path: dist/*
