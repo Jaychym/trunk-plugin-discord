@@ -1,0 +1,252 @@
+#!/usr/bin/env python3
+"""Native Trunk Recorder Pro API v1 Discord uploader; stdlib only."""
+import argparse
+import hashlib
+import json
+import os
+import queue
+import re
+import sqlite3
+import sys
+import threading
+import time
+import urllib.error
+import urllib.parse
+import urllib.request
+import uuid
+from pathlib import Path
+
+VERSION = '0.1.0'
+MAX_AUDIO = 8 * 1024 * 1024
+SCHEMA = {'type':'object','properties':{
+    'webhook': {'type':'string','title':'Default Discord webhook','x-secret':True,'default':''},
+    'dryRun': {'type':'boolean','title':'Dry run (no Discord messages)','default':True},
+    'transcriptWaitSeconds': {'type':'integer','title':'Wait for Whisper (seconds)','minimum':0,'maximum':300,'default':30},
+    'requireTranscript': {'type':'boolean','title':'Skip calls without a transcript','default':True},
+    'attachAudio': {'type':'boolean','title':'Attach audio','default':True},
+    'minimumSeconds': {'type':'number','title':'Minimum call duration (seconds)','minimum':0,'default':0},
+    'workers': {'type':'integer','title':'Concurrent transcript workers','minimum':1,'maximum':8,'default':4},
+}}
+SYSTEM_SCHEMA={'type':'object','properties':{
+    'enabled':{'type':'boolean','title':'Forward this system','default':False},
+    'webhook':{'type':'string','title':'Override Discord webhook','x-secret':True,'default':''},
+    'talkgroups':{'type':'array','title':'Talkgroups (blank = all; IDs or ranges)','items':{'type':'string'},'default':[]},
+}}
+MANIFEST={'id':'discord','name':'Discord calls','version':VERSION,'description':'Send completed radio calls, Whisper transcripts and audio to Discord webhooks.','api':1,'subscribe':['call.concluded'],'audio_formats':['m4a'],'config':SCHEMA,'system_config':SYSTEM_SCHEMA,'license':'MIT'}
+OUT_LOCK=threading.Lock()
+
+def emit(kind, **fields):
+    with OUT_LOCK:
+        print(json.dumps({'type':kind,**fields},ensure_ascii=False),flush=True)
+
+def webhook_valid(url):
+    try:
+        p=urllib.parse.urlsplit(url)
+        return p.scheme=='https' and p.netloc in ('discord.com','canary.discord.com','ptb.discord.com','discordapp.com') and not p.fragment and re.fullmatch(r'/api/(?:v\d+/)?webhooks/\d+/[\w.-]+/?',p.path) is not None
+    except (TypeError,ValueError):
+        return False
+
+def matches(tg, rules):
+    if not rules: return True
+    for rule in rules:
+        for item in re.split(r'[,;\s]+',str(rule).strip().replace(' - ','-')):
+            if item=='*' or item==str(tg): return True
+            m=re.fullmatch(r'(\d+)-(\d+)',item)
+            if m and str(tg).isdigit() and int(m[1])<=int(tg)<=int(m[2]): return True
+    return False
+
+def number(value, default=0):
+    try: return float(value)
+    except (TypeError,ValueError): return default
+
+def transcript_path(event):
+    path=event.get('files',{}).get('json')
+    if path: return Path(path).with_suffix('.transcript.json')
+    for ext in ('m4a','wav'):
+        path=event.get('files',{}).get(ext)
+        if path: return Path(path).with_suffix('.transcript.json')
+    return None
+
+def wait_transcript(event, seconds, stop):
+    path=transcript_path(event)
+    end=time.monotonic()+seconds
+    while not stop.is_set():
+        if path:
+            try:
+                with path.open(encoding='utf-8') as f: data=json.load(f)
+                if isinstance(data,dict) and isinstance(data.get('text'),str): return data['text'].strip()
+            except (OSError, ValueError): pass
+        remaining=end-time.monotonic()
+        if remaining<=0: break
+        stop.wait(min(.25,remaining))
+    return ''
+
+def clip(s,n): return str(s)[:n]
+
+def payload(event, text, audio):
+    c=event.get('call',{})
+    system=c.get('short_name') or event.get('short_name') or str(event.get('path','')).split('/')[0]
+    tg=c.get('talkgroup','?')
+    tag=c.get('talkgroup_tag') or c.get('talkgroup_description') or f'Talkgroup {tg}'
+    fields=[{'name':'System','value':clip(system,256),'inline':True},{'name':'Talkgroup','value':clip(tg,64),'inline':True}]
+    if number(c.get('freq'))>0: fields.append({'name':'Frequency','value':f"{number(c['freq'])/1e6:.5f} MHz",'inline':True})
+    seconds=number(c.get('call_length_ms'))/1000 if c.get('call_length_ms') is not None else number(c.get('call_length'))
+    fields.append({'name':'Duration','value':f'{seconds:.1f} s','inline':True})
+    if c.get('snr') is not None: fields.append({'name':'SNR','value':f"{number(c['snr']):.1f} dB",'inline':True})
+    units=list(dict.fromkeys(str(x['src']) for x in c.get('srcList',[]) if isinstance(x,dict) and x.get('src')))
+    if units: fields.append({'name':'Radio IDs','value':clip(', '.join(units),512),'inline':True})
+    if number(c.get('start_time'))>0: fields.append({'name':'Recorded','value':f"<t:{int(number(c['start_time']))}:F>",'inline':False})
+    if not audio: fields.append({'name':'Audio','value':'Not attached','inline':True})
+    return {'allowed_mentions':{'parse':[]},'embeds':[{'title':clip(tag,256),'description':clip(text or 'No transcript available.',3500),'color':5793266,'fields':fields}]}
+
+def audio_file(event):
+    for ext in ('m4a','wav'):
+        path=event.get('files',{}).get(ext)
+        if path:
+            try:
+                p=Path(path)
+                if 0<p.stat().st_size<=MAX_AUDIO: return p
+            except OSError: pass
+    return None
+
+def request_body(data, audio):
+    raw=json.dumps(data,ensure_ascii=False).encode()
+    if audio is None: return raw,'application/json'
+    boundary=uuid.uuid4().hex
+    # Fixed, safe filename; no untrusted names in headers.
+    ext='m4a' if audio.suffix.lower()=='.m4a' else 'wav'
+    with audio.open('rb') as f: content=f.read(MAX_AUDIO+1)
+    if len(content)>MAX_AUDIO: raise OSError('audio too large')
+    mime='audio/mp4' if ext=='m4a' else 'audio/wav'
+    data['attachments']=[{'id':0,'filename':f'call.{ext}'}]
+    raw=json.dumps(data,ensure_ascii=False).encode()
+    body=(f'--{boundary}\r\nContent-Disposition: form-data; name="payload_json"\r\nContent-Type: application/json\r\n\r\n'.encode()+raw+
+          f'\r\n--{boundary}\r\nContent-Disposition: form-data; name="files[0]"; filename="call.{ext}"\r\nContent-Type: {mime}\r\n\r\n'.encode()+content+f'\r\n--{boundary}--\r\n'.encode())
+    return body,'multipart/form-data; boundary='+boundary
+
+class NoRedirect(urllib.request.HTTPRedirectHandler):
+    def redirect_request(self,*args,**kwargs): return None
+
+class Sender:
+    def __init__(self, stop):
+        self.stop=stop; self.lock=threading.Lock(); self.next_at=0
+        self.opener=urllib.request.build_opener(NoRedirect())
+    def send(self,url,data,audio):
+        p=urllib.parse.urlsplit(url); params=dict(urllib.parse.parse_qsl(p.query)); params['wait']='true'
+        url=urllib.parse.urlunsplit(p._replace(query=urllib.parse.urlencode(params)))
+        body,ctype=request_body(data,audio)
+        for attempt in range(5):
+            if self.stop.is_set(): return False,'shutdown'
+            with self.lock:
+                if self.stop.wait(max(0,self.next_at-time.monotonic())): return False,'shutdown'
+                req=urllib.request.Request(url,data=body,headers={'Content-Type':ctype,'User-Agent':'trunk-plugin-discord/0.1.0'},method='POST')
+                try:
+                    with self.opener.open(req,timeout=10) as resp:
+                        resp.read(65536)
+                        if resp.headers.get('X-RateLimit-Remaining')=='0': self.next_at=time.monotonic()+max(0,number(resp.headers.get('X-RateLimit-Reset-After')))
+                        return True,'sent'
+                except urllib.error.HTTPError as e:
+                    status=e.code
+                    if status==429:
+                        delay=number(e.headers.get('Retry-After'),1)
+                        try: delay=number(json.loads(e.read(65536)).get('retry_after'),delay)
+                        except (ValueError,AttributeError): pass
+                        self.next_at=time.monotonic()+max(.25,delay)
+                        if delay>120: return False,'rate limit exceeds retry budget'
+                    elif status!=408 and not 500<=status<=599: return False,f'HTTP {status}'
+                    e.close()
+                except (OSError,urllib.error.URLError): pass
+            if self.stop.wait(min(16,2**attempt)): return False,'shutdown'
+        return False,'retry limit reached'
+
+class Plugin:
+    def __init__(self, hello):
+        self.config=hello.get('config') or {}; self.systems=hello.get('systems') or []
+        self.stop=threading.Event(); self.jobs=queue.Queue(maxsize=512); self.sender=Sender(self.stop)
+        self.lock=threading.Lock(); self.pending=set()
+        self.db=sqlite3.connect(Path(hello.get('data_dir') or '.')/'discord-state.sqlite',check_same_thread=False)
+        self.db.execute('CREATE TABLE IF NOT EXISTS sent (key TEXT PRIMARY KEY, ts INTEGER NOT NULL)')
+        self.db.execute('DELETE FROM sent WHERE ts < ?', (int(time.time())-7*86400,)); self.db.commit()
+        self.workers=[]
+    def result(self,event,outcome,message):
+        emit('call.result',path=event['path'],outcome=outcome,message=message)
+    def system(self,event):
+        c=event.get('call',{}); sid=c.get('system_id',event.get('system_id')); idx=event.get('system'); name=c.get('short_name') or str(event['path']).split('/')[0]
+        for s in self.systems:
+            if (sid is not None and s.get('id')==sid) or s.get('short_name')==name or (idx is not None and s.get('index')==idx): return s.get('config') or {}
+        return {}
+    def accept(self,event):
+        c=event.get('call') or {}; conf=self.system(event)
+        if not conf.get('enabled') or not matches(c.get('talkgroup'),conf.get('talkgroups',[])):
+            return self.result(event,'skipped','system or talkgroup filter')
+        if c.get('encrypted') or c.get('decrypted'): return self.result(event,'skipped','encrypted or decrypted call')
+        duration=number(c.get('call_length_ms'))/1000 if c.get('call_length_ms') is not None else number(c.get('call_length'))
+        if duration<number(self.config.get('minimumSeconds')): return self.result(event,'skipped','minimum duration')
+        url=conf.get('webhook') or self.config.get('webhook',''); dry=self.config.get('dryRun',True)
+        if not dry and not webhook_valid(url): return self.result(event,'failed','invalid Discord webhook')
+        key=hashlib.sha256((event['path']+'\0'+url).encode()).hexdigest()
+        with self.lock:
+            if key in self.pending: return  # original event will receive its result
+            if not dry and self.db.execute('SELECT 1 FROM sent WHERE key=?',(key,)).fetchone(): return self.result(event,'ok','already sent')
+            self.pending.add(key)
+        try: self.jobs.put_nowait((event,url,key))
+        except queue.Full:
+            with self.lock: self.pending.discard(key)
+            self.result(event,'failed','queue full')
+    def worker(self):
+        while not self.stop.is_set():
+            try: event,url,key=self.jobs.get(timeout=.2)
+            except queue.Empty: continue
+            outcome='failed'; message='internal error'
+            try:
+                text=wait_transcript(event,max(0,min(300,number(self.config.get('transcriptWaitSeconds'),30))),self.stop)
+                if self.stop.is_set(): message='shutdown'
+                elif not text and self.config.get('requireTranscript',True): outcome='skipped'; message='no transcript'
+                else:
+                    audio=audio_file(event) if self.config.get('attachAudio',True) else None
+                    if self.config.get('dryRun',True):
+                        outcome='skipped'; message='dry run'; emit('log',level='info',message=f"Dry run: {event['path']}; transcript={bool(text)} audio={bool(audio)}")
+                    else:
+                        ok,message=self.sender.send(url,payload(event,text,audio),audio)
+                        if ok:
+                            outcome='ok'
+                            with self.lock:
+                                self.db.execute('INSERT OR REPLACE INTO sent VALUES (?,?)',(key,int(time.time()))); self.db.commit()
+                        else: emit('log',level='warning',message='Discord delivery failed: '+message)
+            except Exception as exc:
+                # Do not print exception text: HTTP exceptions may contain webhook URLs.
+                emit('log',level='error',message='Discord processing error: '+type(exc).__name__)
+            finally:
+                self.result(event,outcome,message)
+                with self.lock: self.pending.discard(key)
+                self.jobs.task_done()
+    def run(self):
+        for _ in range(max(1,min(8,int(number(self.config.get('workers'),4))))):
+            t=threading.Thread(target=self.worker,daemon=True); t.start(); self.workers.append(t)
+        emit('ready'); emit('status',state='ok',message='Dry run enabled' if self.config.get('dryRun',True) else 'Discord uploader ready')
+        try:
+            for line in sys.stdin:
+                try:
+                    event=json.loads(line)
+                    if event.get('type')=='shutdown': break
+                    if event.get('type')=='call.concluded': self.accept(event)
+                except Exception as exc:
+                    emit('log',level='error',message='Event error: '+type(exc).__name__)
+                    if isinstance(locals().get('event'),dict) and event.get('type')=='call.concluded' and event.get('path'): self.result(event,'failed','invalid event')
+        finally:
+            self.stop.set()
+            while True:
+                try: event,_,_=self.jobs.get_nowait(); self.result(event,'failed','shutdown'); self.jobs.task_done()
+                except queue.Empty: break
+            for t in self.workers: t.join(.5)
+
+def main():
+    if '--describe' in sys.argv: print(json.dumps(MANIFEST)); return
+    if '--version' in sys.argv: print(VERSION); return
+    line=sys.stdin.readline()
+    if not line: return
+    hello=json.loads(line)
+    if hello.get('type')!='hello' or hello.get('api')!=1: raise SystemExit('Expected API v1 hello')
+    Plugin(hello).run()
+
+if __name__=='__main__': main()
